@@ -82,6 +82,11 @@ kubectl apply -f https://github.com/HariBoddapati01/kubtenant/releases/latest/do
 make deploy IMG=ghcr.io/hariboddapati01/kubtenant:latest
 ```
 
+> **Upgrading with Helm:** Helm installs the files in `crds/` once and never
+> upgrades them. Before running `helm upgrade` to a release that adds an API
+> version or field, apply the new CRD from the new chart first:
+> `kubectl apply -f charts/kubtenant/crds/`.
+
 Then create a tenant and watch it provision:
 
 ```bash
@@ -94,6 +99,13 @@ kubectl get tenant acme -w
 kubectl get ns -l platform.hariboddapati.dev/tenant=acme
 kubectl get resourcequota,limitrange,networkpolicy,rolebinding -n acme-prod
 ```
+
+Guardrails are symmetric: remove `owners`, set `networkIsolation: false`, or
+drop `resourceQuota`, `limitRange` or `priorityClass` from the spec and the
+corresponding objects are deleted on the next reconcile. A namespace that
+already exists is only taken over if it carries
+`platform.hariboddapati.dev/tenant=<tenant>`; otherwise the Tenant reports
+`Error` rather than silently adopting it.
 
 ## The API
 

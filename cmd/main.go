@@ -39,7 +39,7 @@ func main() {
 		"Enable leader election for controller manager, ensuring only one active manager.")
 	flag.BoolVar(&secureMetrics, "metrics-secure", false,
 		"If set, the metrics endpoint is served with TLS.")
-	opts := zap.Options{Development: true}
+	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -57,6 +57,7 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "kubtenant.hariboddapati.dev",
+		Cache:                  controller.ManagedObjectCacheOptions(),
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")

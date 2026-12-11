@@ -5,6 +5,9 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "kubtenant.labels" . | nindent 4 }}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.leaderElection.enabled) }}
+{{- fail "replicaCount > 1 requires leaderElection.enabled=true, otherwise every replica reconciles concurrently" }}
+{{- end }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:

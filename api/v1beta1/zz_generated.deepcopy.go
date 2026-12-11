@@ -151,6 +151,11 @@ func (in *TenantSpec) DeepCopyInto(out *TenantSpec) {
 		*out = new(LimitRangeSpec)
 		**out = **in
 	}
+	if in.NetworkIsolation != nil {
+		in, out := &in.NetworkIsolation, &out.NetworkIsolation
+		*out = new(bool)
+		**out = **in
+	}
 	if in.PriorityClass != nil {
 		in, out := &in.PriorityClass, &out.PriorityClass
 		*out = new(PriorityClassSpec)

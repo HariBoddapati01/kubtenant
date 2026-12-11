@@ -147,7 +147,10 @@ spec:
                 description: |-
                   NetworkIsolation, when true, installs default-deny ingress AND egress
                   NetworkPolicies in each namespace, plus allow-same-tenant rules in both
-                  directions and an egress allowance for DNS to kube-system.
+                  directions and an egress allowance for DNS to kube-system. Defaults to
+                  true. It is a pointer so typed clients can express an explicit false:
+                  a plain bool with omitempty is dropped from the request and the CRD
+                  default would silently turn isolation back on.
                 type: boolean
               ownerRole:
                 default: admin
@@ -458,7 +461,10 @@ spec:
                 description: |-
                   NetworkIsolation, when true, installs default-deny ingress AND egress
                   NetworkPolicies in each namespace, plus allow-same-tenant rules in both
-                  directions and an egress allowance for DNS to kube-system.
+                  directions and an egress allowance for DNS to kube-system. Defaults to
+                  true. It is a pointer so typed clients can express an explicit false:
+                  a plain bool with omitempty is dropped from the request and the CRD
+                  default would silently turn isolation back on.
                 type: boolean
               ownerRole:
                 default: admin

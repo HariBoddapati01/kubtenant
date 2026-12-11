@@ -5,6 +5,8 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  # Lets release.yaml gate publishing on this exact pipeline.
+  workflow_call:
 
 permissions:
   contents: read
@@ -44,8 +46,12 @@ jobs:
       # Run golangci-lint (v2) via `go run` so it is compiled with the runner's
       # own Go toolchain. A prebuilt action binary can lag the module's Go
       # version and refuse to lint it; building from source avoids that skew.
+      # The version is pinned (and shared with the Makefile) so a new lint
+      # release cannot turn main red on its own.
       - name: golangci-lint
-        run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest run ./...
+        run: make lint
+      - name: govulncheck
+        run: make vulncheck
 
   integration:
     name: envtest integration
@@ -67,6 +73,8 @@ jobs:
       - uses: azure/setup-helm@v4
       - name: helm lint
         run: helm lint charts/kubtenant
+      - name: chart ClusterRole matches config/rbac/role.yaml
+        run: hack/check-chart-rbac.sh
       - name: chart CRD matches config/crd
         run: |
           diff -u config/crd/bases/platform.hariboddapati.dev_tenants.yaml \
