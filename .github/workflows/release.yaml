@@ -12,7 +12,14 @@ env:
   IMAGE: ghcr.io/hariboddapati01/kubtenant
 
 jobs:
+  # A tag must pass the full CI pipeline before anything is published.
+  ci:
+    uses: ./.github/workflows/ci.yaml
+    permissions:
+      contents: read
+
   release:
+    needs: ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

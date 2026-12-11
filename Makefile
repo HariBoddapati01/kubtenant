@@ -35,21 +35,29 @@ vet: ## Run go vet.
 test: generate fmt vet ## Run unit tests.
 	go test ./... -race -coverprofile=cover.out
 
-ENVTEST_K8S_VERSION ?= 1.36.x
-SETUP_ENVTEST = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.24
+ENVTEST_K8S_VERSION ?= 1.37.x
+SETUP_ENVTEST = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
 
 .PHONY: test-integration
 test-integration: generate ## Run envtest integration tests against a real kube-apiserver.
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(PWD)/bin -p path)" \
 		go test ./internal/controller -tags=integration -run TestIntegration -v -timeout 10m
 
+GOLANGCI_LINT_VERSION ?= v2.16.0
+GOVULNCHECK_VERSION ?= v1.11.0
+
 .PHONY: lint
-lint: ## Run golangci-lint.
-	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest run ./...
+lint: ## Run golangci-lint (pinned so local and CI agree).
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run ./...
+
+.PHONY: vulncheck
+vulncheck: ## Scan dependencies and reachable call paths for known vulnerabilities.
+	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
 .PHONY: helm-lint
-helm-lint: ## Lint the Helm chart and check the chart CRD matches config/crd.
+helm-lint: ## Lint the Helm chart and check the chart CRD and ClusterRole match config/.
 	helm lint charts/kubtenant
+	hack/check-chart-rbac.sh
 	diff -u config/crd/bases/platform.hariboddapati.dev_tenants.yaml \
 		charts/kubtenant/crds/platform.hariboddapati.dev_tenants.yaml \
 		|| (echo "chart CRD is out of date; run: cp config/crd/bases/*.yaml charts/kubtenant/crds/" && exit 1)
@@ -87,11 +95,12 @@ uninstall: ## Remove CRDs from the cluster.
 	kubectl delete -f config/crd/bases
 
 .PHONY: deploy
-deploy: install ## Deploy the controller to the cluster.
+deploy: install ## Deploy the controller to the cluster (override the image with IMG=...).
+	kubectl apply -f config/manager/namespace.yaml
 	kubectl apply -f config/rbac/service_account.yaml
 	kubectl apply -f config/rbac/role.yaml
 	kubectl apply -f config/rbac/role_binding.yaml
-	kubectl apply -f config/manager/manager.yaml
+	sed "s|image: ghcr.io/hariboddapati01/kubtenant:latest|image: $(IMG)|" config/manager/manager.yaml | kubectl apply -f -
 
 .PHONY: undeploy
 undeploy: ## Remove the controller from the cluster.
@@ -99,3 +108,4 @@ undeploy: ## Remove the controller from the cluster.
 	kubectl delete -f config/rbac/role_binding.yaml --ignore-not-found
 	kubectl delete -f config/rbac/role.yaml --ignore-not-found
 	kubectl delete -f config/rbac/service_account.yaml --ignore-not-found
+	kubectl delete -f config/manager/namespace.yaml --ignore-not-found

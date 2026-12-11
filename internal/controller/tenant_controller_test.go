@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -42,7 +43,7 @@ func newTenant() *platformv1beta1.Tenant {
 			Namespaces:       []string{"acme-dev", "acme-prod"},
 			Owners:           []platformv1beta1.Subject{{Kind: "Group", Name: "acme-admins"}},
 			OwnerRole:        "admin",
-			NetworkIsolation: true,
+			NetworkIsolation: ptr.To(true),
 			ResourceQuota:    &platformv1beta1.ResourceQuotaSpec{CPU: "8", Memory: "16Gi", Pods: "50"},
 			LimitRange: &platformv1beta1.LimitRangeSpec{
 				DefaultCPU: "500m", DefaultMemory: "512Mi",

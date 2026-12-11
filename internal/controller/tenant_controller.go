@@ -10,16 +10,22 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	platformv1beta1 "github.com/HariBoddapati01/kubtenant/api/v1beta1"
 )
@@ -27,6 +33,11 @@ import (
 const (
 	// LabelTenant marks every managed object with the owning tenant's name and
 	// is also the selector used by the allow-same-tenant NetworkPolicy.
+	//
+	// On a Namespace this label means "owned by this tenant": the controller
+	// refuses to touch an existing namespace that lacks it (see
+	// reconcileNamespace), and a cluster admin can deliberately hand an
+	// existing namespace to a tenant by setting it.
 	LabelTenant = "platform.hariboddapati.dev/tenant"
 	// LabelManagedBy is the standard recommended label identifying the operator.
 	LabelManagedBy = "app.kubernetes.io/managed-by"
@@ -34,6 +45,26 @@ const (
 	managerName = "kubtenant"
 
 	conditionReady = "Ready"
+
+	// labelPSSEnforce is the Pod Security Standards enforcement label managed
+	// on tenant namespaces when spec.podSecurity is set.
+	labelPSSEnforce = "pod-security.kubernetes.io/enforce"
+	// annotationPSSManaged records that the PSS label on a namespace was
+	// written by this operator, so clearing spec.podSecurity removes only a
+	// label we own and never one a cluster admin set by hand.
+	annotationPSSManaged = "platform.hariboddapati.dev/pss-managed"
+	// annotationDisplayName surfaces spec.displayName on each namespace.
+	annotationDisplayName = "platform.hariboddapati.dev/display-name"
+
+	// Names of the per-namespace children. Shared with deletion so removing a
+	// guardrail from the spec removes exactly the object that enabling it made.
+	quotaName                 = managerName + "-quota"
+	limitRangeName            = managerName + "-limits"
+	ownersRoleBindingName     = managerName + "-owners"
+	denyPolicyName            = managerName + "-default-deny-ingress"
+	allowSameTenantPolicyName = managerName + "-allow-same-tenant"
+	allowDNSPolicyName        = managerName + "-allow-dns"
+	priorityRestrictQuotaName = managerName + "-priority-restrict"
 )
 
 // TenantReconciler reconciles a Tenant object into a set of guardrailed namespaces.
@@ -42,7 +73,9 @@ type TenantReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=platform.hariboddapati.dev,resources=tenants,verbs=get;list;watch;create;update;patch;delete
+// The controller only reads Tenants and writes their status subresource; it
+// never creates or mutates Tenant specs, so it holds no write verbs on them.
+// +kubebuilder:rbac:groups=platform.hariboddapati.dev,resources=tenants,verbs=get;list;watch
 // +kubebuilder:rbac:groups=platform.hariboddapati.dev,resources=tenants/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=platform.hariboddapati.dev,resources=tenants/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch;delete
@@ -58,15 +91,22 @@ type TenantReconciler struct {
 // +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile drives the observed state of a Tenant toward its spec. It is
-// idempotent: every managed object is created-or-updated, so repeated calls
-// converge without side effects.
+// idempotent: every managed object is created-or-updated when its guardrail
+// is enabled and deleted when it is not, so repeated calls converge without
+// side effects and disabling a feature actually removes it.
 func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
 	var tenant platformv1beta1.Tenant
 	if err := r.Get(ctx, req.NamespacedName, &tenant); err != nil {
-		// Not found: owned namespaces are garbage-collected via owner references.
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			// Owned objects are garbage-collected via owner references. Drop
+			// the per-tenant gauge so a deleted tenant's last value does not
+			// linger in /metrics forever.
+			tenantNamespaces.DeleteLabelValues(req.Name)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
 	}
 
 	// Tenant-scoped PriorityClass is cluster-scoped and reconciled once, not
@@ -80,109 +120,217 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		if err := r.reconcileNamespace(ctx, &tenant, ns); err != nil {
 			return r.fail(ctx, &tenant, fmt.Errorf("namespace %q: %w", ns, err))
 		}
-		if tenant.Spec.ResourceQuota != nil {
-			if err := r.reconcileResourceQuota(ctx, &tenant, ns); err != nil {
-				return r.fail(ctx, &tenant, fmt.Errorf("resourcequota in %q: %w", ns, err))
-			}
-		}
-		if tenant.Spec.LimitRange != nil {
-			if err := r.reconcileLimitRange(ctx, &tenant, ns); err != nil {
-				return r.fail(ctx, &tenant, fmt.Errorf("limitrange in %q: %w", ns, err))
-			}
-		}
-		if tenant.Spec.NetworkIsolation {
-			if err := r.reconcileNetworkPolicies(ctx, &tenant, ns); err != nil {
-				return r.fail(ctx, &tenant, fmt.Errorf("networkpolicy in %q: %w", ns, err))
-			}
-		}
-		if len(tenant.Spec.Owners) > 0 {
-			if err := r.reconcileOwnerRBAC(ctx, &tenant, ns); err != nil {
-				return r.fail(ctx, &tenant, fmt.Errorf("rbac in %q: %w", ns, err))
-			}
-		}
-		if tenant.Spec.PriorityClass != nil && tenant.Spec.PriorityClass.Restrict {
-			if err := r.reconcilePriorityRestriction(ctx, &tenant, ns); err != nil {
-				return r.fail(ctx, &tenant, fmt.Errorf("priority restriction in %q: %w", ns, err))
-			}
+		if err := r.reconcileGuardrails(ctx, &tenant, ns); err != nil {
+			return r.fail(ctx, &tenant, err)
 		}
 		provisioned = append(provisioned, ns)
 	}
 
-	// Prune namespaces that were previously provisioned for this tenant but are
-	// no longer desired. This must run before succeed overwrites status, since
-	// it compares the previous status.Namespaces against the desired set.
 	if err := r.pruneNamespaces(ctx, &tenant, provisioned); err != nil {
 		return r.fail(ctx, &tenant, fmt.Errorf("pruning stale namespaces: %w", err))
 	}
 
-	logger.Info("tenant reconciled", "tenant", tenant.Name, "namespaces", provisioned)
+	logger.V(1).Info("tenant reconciled", "tenant", tenant.Name, "namespaces", provisioned)
 	return r.succeed(ctx, &tenant, provisioned)
 }
 
-// pruneNamespaces deletes namespaces that this operator previously provisioned
-// for the tenant (recorded in status.Namespaces) but that are no longer present
-// in the desired set. To avoid deleting namespaces the operator does not own, it
-// verifies the tenant-ownership label before issuing the delete. Deletion of an
-// already-absent namespace is treated as success.
+// guardrail pairs the apply path of one per-namespace feature with the exact
+// objects that must disappear when the feature is turned off.
+type guardrail struct {
+	name    string
+	enabled bool
+	apply   func(ctx context.Context, t *platformv1beta1.Tenant, ns string) error
+	// stale lists the children to delete when the guardrail is disabled.
+	stale func(ns string) []client.Object
+}
+
+func (r *TenantReconciler) guardrails(t *platformv1beta1.Tenant) []guardrail {
+	nsObj := func(ns string) metav1.ObjectMeta { return metav1.ObjectMeta{Namespace: ns} }
+	return []guardrail{
+		{
+			name:    "resourcequota",
+			enabled: t.Spec.ResourceQuota != nil,
+			apply:   r.reconcileResourceQuota,
+			stale: func(ns string) []client.Object {
+				m := nsObj(ns)
+				m.Name = quotaName
+				return []client.Object{&corev1.ResourceQuota{ObjectMeta: m}}
+			},
+		},
+		{
+			name:    "limitrange",
+			enabled: t.Spec.LimitRange != nil,
+			apply:   r.reconcileLimitRange,
+			stale: func(ns string) []client.Object {
+				m := nsObj(ns)
+				m.Name = limitRangeName
+				return []client.Object{&corev1.LimitRange{ObjectMeta: m}}
+			},
+		},
+		{
+			name:    "networkpolicy",
+			enabled: t.Spec.NetworkIsolation == nil || *t.Spec.NetworkIsolation,
+			apply:   r.reconcileNetworkPolicies,
+			stale: func(ns string) []client.Object {
+				out := make([]client.Object, 0, 3)
+				for _, name := range []string{denyPolicyName, allowSameTenantPolicyName, allowDNSPolicyName} {
+					m := nsObj(ns)
+					m.Name = name
+					out = append(out, &networkingv1.NetworkPolicy{ObjectMeta: m})
+				}
+				return out
+			},
+		},
+		{
+			name:    "rbac",
+			enabled: len(t.Spec.Owners) > 0,
+			apply:   r.reconcileOwnerRBAC,
+			stale: func(ns string) []client.Object {
+				m := nsObj(ns)
+				m.Name = ownersRoleBindingName
+				return []client.Object{&rbacv1.RoleBinding{ObjectMeta: m}}
+			},
+		},
+		{
+			name:    "priority restriction",
+			enabled: t.Spec.PriorityClass != nil && t.Spec.PriorityClass.Restrict,
+			apply:   r.reconcilePriorityRestriction,
+			stale: func(ns string) []client.Object {
+				m := nsObj(ns)
+				m.Name = priorityRestrictQuotaName
+				return []client.Object{&corev1.ResourceQuota{ObjectMeta: m}}
+			},
+		},
+	}
+}
+
+// reconcileGuardrails applies every enabled guardrail in a namespace and
+// removes the children of every disabled one. Removal is what makes
+// `owners: []` revoke access and `networkIsolation: false` lift the
+// default-deny policies instead of silently leaving them behind.
+func (r *TenantReconciler) reconcileGuardrails(ctx context.Context, t *platformv1beta1.Tenant, ns string) error {
+	for _, g := range r.guardrails(t) {
+		if g.enabled {
+			if err := g.apply(ctx, t, ns); err != nil {
+				return fmt.Errorf("%s in %q: %w", g.name, ns, err)
+			}
+			continue
+		}
+		for _, obj := range g.stale(ns) {
+			if err := r.deleteManaged(ctx, t, obj); err != nil {
+				return fmt.Errorf("removing %s %q in %q: %w", g.name, obj.GetName(), ns, err)
+			}
+		}
+	}
+	return nil
+}
+
+// deleteManaged deletes obj if it exists and carries this tenant's label. A
+// same-named object that belongs to someone else, or one already being
+// deleted, is left alone. Absence is success.
+func (r *TenantReconciler) deleteManaged(ctx context.Context, t *platformv1beta1.Tenant, obj client.Object) error {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if obj.GetLabels()[LabelTenant] != t.Name || !obj.GetDeletionTimestamp().IsZero() {
+		return nil
+	}
+	log.FromContext(ctx).Info("removing disabled guardrail",
+		"tenant", t.Name, "namespace", obj.GetNamespace(), "name", obj.GetName())
+	return client.IgnoreNotFound(r.Delete(ctx, obj))
+}
+
+// pruneNamespaces deletes namespaces this tenant owns that are no longer in
+// spec.namespaces. Ownership means both the tenant label and a controller
+// ownerReference to this Tenant, so a namespace an admin merely labeled
+// (without it ever being adopted) is never deleted, and a namespace the
+// operator created but failed to record in status is still cleaned up.
 func (r *TenantReconciler) pruneNamespaces(ctx context.Context, t *platformv1beta1.Tenant, desired []string) error {
 	desiredSet := make(map[string]struct{}, len(desired))
 	for _, ns := range desired {
 		desiredSet[ns] = struct{}{}
 	}
 
+	var owned corev1.NamespaceList
+	if err := r.List(ctx, &owned, client.MatchingLabels{LabelTenant: t.Name}); err != nil {
+		return fmt.Errorf("listing tenant namespaces: %w", err)
+	}
+
 	logger := log.FromContext(ctx)
-	for _, prev := range t.Status.Namespaces {
-		if _, ok := desiredSet[prev]; ok {
+	for i := range owned.Items {
+		ns := &owned.Items[i]
+		if _, ok := desiredSet[ns.Name]; ok || !ns.DeletionTimestamp.IsZero() {
 			continue
 		}
-
-		var ns corev1.Namespace
-		if err := r.Get(ctx, client.ObjectKey{Name: prev}, &ns); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return fmt.Errorf("namespace %q: %w", prev, err)
-		}
-
-		// Only delete namespaces this operator owns, identified by the tenant
-		// label. A namespace re-created out from under us, or one that happens to
-		// share the name, is left untouched.
-		if ns.Labels[LabelTenant] != t.Name {
-			logger.Info("skipping prune of unowned namespace", "tenant", t.Name, "namespace", prev)
+		if !ownedByTenant(ns, t) {
+			logger.Info("skipping prune of namespace without tenant ownerReference", "tenant", t.Name, "namespace", ns.Name)
 			continue
 		}
-
-		logger.Info("pruning stale namespace", "tenant", t.Name, "namespace", prev)
-		if err := client.IgnoreNotFound(r.Delete(ctx, &ns)); err != nil {
-			return fmt.Errorf("deleting namespace %q: %w", prev, err)
+		logger.Info("pruning stale namespace", "tenant", t.Name, "namespace", ns.Name)
+		if err := client.IgnoreNotFound(r.Delete(ctx, ns)); err != nil {
+			return fmt.Errorf("deleting namespace %q: %w", ns.Name, err)
 		}
 	}
 	return nil
 }
 
-// labelPSSEnforce is the Pod Security Standards enforcement label managed on
-// tenant namespaces when spec.podSecurity is set.
-const labelPSSEnforce = "pod-security.kubernetes.io/enforce"
+// ownedByTenant reports whether obj's controller ownerReference points at t.
+func ownedByTenant(obj metav1.Object, t *platformv1beta1.Tenant) bool {
+	ref := metav1.GetControllerOf(obj)
+	return ref != nil && ref.Kind == "Tenant" && ref.Name == t.Name && ref.UID == t.UID
+}
 
+// reconcileNamespace creates the namespace or converges an existing one that
+// this tenant owns. An existing namespace without this tenant's label is
+// refused rather than adopted: otherwise listing `kubtenant-system` or
+// `monitoring` in a Tenant would hand its owners admin inside it and GC it
+// with the tenant. A cluster admin opts a namespace in by labeling it.
 func (r *TenantReconciler) reconcileNamespace(ctx context.Context, t *platformv1beta1.Tenant, name string) error {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	switch err := r.Get(ctx, client.ObjectKeyFromObject(ns), ns); {
+	case err == nil:
+		switch owner := ns.Labels[LabelTenant]; {
+		case owner == "":
+			return fmt.Errorf("namespace already exists and is not managed by %s; to adopt it, label it %s=%s",
+				managerName, LabelTenant, t.Name)
+		case owner != t.Name:
+			return fmt.Errorf("namespace belongs to tenant %q", owner)
+		}
+	case !apierrors.IsNotFound(err):
+		return err
+	}
+
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, ns, func() error {
 		applyLabels(&ns.ObjectMeta, t)
-		if t.Spec.PodSecurity != "" {
-			ns.Labels[labelPSSEnforce] = t.Spec.PodSecurity
-		} else {
-			// Clearing spec.podSecurity releases the label back to the user.
-			delete(ns.Labels, labelPSSEnforce)
-		}
+		reconcilePSSLabel(ns, t)
 		if t.Spec.DisplayName != "" {
 			if ns.Annotations == nil {
 				ns.Annotations = map[string]string{}
 			}
-			ns.Annotations["platform.hariboddapati.dev/display-name"] = t.Spec.DisplayName
+			ns.Annotations[annotationDisplayName] = t.Spec.DisplayName
 		}
 		return controllerutil.SetControllerReference(t, ns, r.Scheme)
 	})
 	return err
+}
+
+// reconcilePSSLabel manages the PSS enforce label and records, via an
+// annotation, that the operator wrote it. Clearing spec.podSecurity removes
+// the label only when that annotation is present, so a label a cluster admin
+// set by hand on a tenant namespace survives.
+func reconcilePSSLabel(ns *corev1.Namespace, t *platformv1beta1.Tenant) {
+	if t.Spec.PodSecurity != "" {
+		ns.Labels[labelPSSEnforce] = t.Spec.PodSecurity
+		if ns.Annotations == nil {
+			ns.Annotations = map[string]string{}
+		}
+		ns.Annotations[annotationPSSManaged] = "true"
+		return
+	}
+	if ns.Annotations[annotationPSSManaged] == "true" {
+		delete(ns.Labels, labelPSSEnforce)
+		delete(ns.Annotations, annotationPSSManaged)
+	}
 }
 
 func (r *TenantReconciler) reconcileResourceQuota(ctx context.Context, t *platformv1beta1.Tenant, ns string) error {
@@ -190,7 +338,7 @@ func (r *TenantReconciler) reconcileResourceQuota(ctx context.Context, t *platfo
 	if err != nil {
 		return err
 	}
-	rq := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: managerName + "-quota", Namespace: ns}}
+	rq := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: quotaName, Namespace: ns}}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, rq, func() error {
 		applyLabels(&rq.ObjectMeta, t)
 		rq.Spec.Hard = hard
@@ -232,7 +380,7 @@ func (r *TenantReconciler) reconcileLimitRange(ctx context.Context, t *platformv
 		})
 	}
 
-	lr := &corev1.LimitRange{ObjectMeta: metav1.ObjectMeta{Name: managerName + "-limits", Namespace: ns}}
+	lr := &corev1.LimitRange{ObjectMeta: metav1.ObjectMeta{Name: limitRangeName, Namespace: ns}}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, lr, func() error {
 		applyLabels(&lr.ObjectMeta, t)
 		lr.Spec.Limits = items
@@ -272,7 +420,7 @@ func (r *TenantReconciler) reconcileNetworkPolicies(ctx context.Context, t *plat
 	// 1. Default-deny all ingress AND egress. The name keeps its historical
 	// "-ingress" suffix for upgrade continuity; CreateOrUpdate widens the
 	// policyTypes on existing objects.
-	deny := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: managerName + "-default-deny-ingress", Namespace: ns}}
+	deny := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: denyPolicyName, Namespace: ns}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, deny, func() error {
 		applyLabels(&deny.ObjectMeta, t)
 		deny.Spec = networkingv1.NetworkPolicySpec{
@@ -285,7 +433,7 @@ func (r *TenantReconciler) reconcileNetworkPolicies(ctx context.Context, t *plat
 	}
 
 	// 2. Allow traffic to/from any namespace belonging to the same tenant.
-	allow := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: managerName + "-allow-same-tenant", Namespace: ns}}
+	allow := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: allowSameTenantPolicyName, Namespace: ns}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, allow, func() error {
 		applyLabels(&allow.ObjectMeta, t)
 		allow.Spec = networkingv1.NetworkPolicySpec{
@@ -307,7 +455,7 @@ func (r *TenantReconciler) reconcileNetworkPolicies(ctx context.Context, t *plat
 	// every in-namespace lookup breaks.
 	dnsPort := intstr.FromInt32(53)
 	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
-	dns := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: managerName + "-allow-dns", Namespace: ns}}
+	dns := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: allowDNSPolicyName, Namespace: ns}}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, dns, func() error {
 		applyLabels(&dns.ObjectMeta, t)
 		dns.Spec = networkingv1.NetworkPolicySpec{
@@ -343,7 +491,7 @@ func (r *TenantReconciler) reconcileOwnerRBAC(ctx context.Context, t *platformv1
 			Name:     o.Name,
 		})
 	}
-	rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: managerName + "-owners", Namespace: ns}}
+	rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: ownersRoleBindingName, Namespace: ns}}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, rb, func() error {
 		applyLabels(&rb.ObjectMeta, t)
 		rb.Subjects = subjects
@@ -369,19 +517,7 @@ func tenantPriorityClassName(t *platformv1beta1.Tenant) string {
 func (r *TenantReconciler) reconcilePriorityClass(ctx context.Context, t *platformv1beta1.Tenant) error {
 	name := tenantPriorityClassName(t)
 	if t.Spec.PriorityClass == nil {
-		var pc schedulingv1.PriorityClass
-		err := r.Get(ctx, client.ObjectKey{Name: name}, &pc)
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		// Only delete a class this tenant owns.
-		if pc.Labels[LabelTenant] != t.Name {
-			return nil
-		}
-		return client.IgnoreNotFound(r.Delete(ctx, &pc))
+		return r.deleteManaged(ctx, t, &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: name}})
 	}
 
 	preempt := corev1.PreemptLowerPriority
@@ -403,7 +539,7 @@ func (r *TenantReconciler) reconcilePriorityClass(ctx context.Context, t *platfo
 // allows zero of them. Pods without a priorityClassName are not selected by
 // the scope, so they remain unaffected.
 func (r *TenantReconciler) reconcilePriorityRestriction(ctx context.Context, t *platformv1beta1.Tenant, ns string) error {
-	rq := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: managerName + "-priority-restrict", Namespace: ns}}
+	rq := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: priorityRestrictQuotaName, Namespace: ns}}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, rq, func() error {
 		applyLabels(&rq.ObjectMeta, t)
 		rq.Spec = corev1.ResourceQuotaSpec{
@@ -423,7 +559,10 @@ func (r *TenantReconciler) reconcilePriorityRestriction(ctx context.Context, t *
 
 // --- status helpers ---
 
+// succeed records a healthy pass. The status write is skipped when nothing
+// changed, so a converged tenant costs no API write per reconcile.
 func (r *TenantReconciler) succeed(ctx context.Context, t *platformv1beta1.Tenant, namespaces []string) (ctrl.Result, error) {
+	before := t.Status.DeepCopy()
 	t.Status.ObservedGeneration = t.Generation
 	t.Status.Phase = platformv1beta1.TenantPhaseActive
 	t.Status.Namespaces = namespaces
@@ -436,10 +575,14 @@ func (r *TenantReconciler) succeed(ctx context.Context, t *platformv1beta1.Tenan
 	})
 	reconcileTotal.WithLabelValues(resultSuccess).Inc()
 	tenantNamespaces.WithLabelValues(t.Name).Set(float64(len(namespaces)))
+	if equality.Semantic.DeepEqual(before, &t.Status) {
+		return ctrl.Result{}, nil
+	}
 	return ctrl.Result{}, r.Status().Update(ctx, t)
 }
 
 func (r *TenantReconciler) fail(ctx context.Context, t *platformv1beta1.Tenant, cause error) (ctrl.Result, error) {
+	before := t.Status.DeepCopy()
 	t.Status.ObservedGeneration = t.Generation
 	t.Status.Phase = platformv1beta1.TenantPhaseError
 	meta.SetStatusCondition(&t.Status.Conditions, metav1.Condition{
@@ -450,6 +593,9 @@ func (r *TenantReconciler) fail(ctx context.Context, t *platformv1beta1.Tenant, 
 		ObservedGeneration: t.Generation,
 	})
 	reconcileTotal.WithLabelValues(resultError).Inc()
+	if equality.Semantic.DeepEqual(before, &t.Status) {
+		return ctrl.Result{}, cause
+	}
 	// Best-effort status update; return the original cause so the item requeues.
 	if err := r.Status().Update(ctx, t); err != nil && !apierrors.IsConflict(err) {
 		log.FromContext(ctx).Error(err, "failed to update status after error")
@@ -457,12 +603,50 @@ func (r *TenantReconciler) fail(ctx context.Context, t *platformv1beta1.Tenant, 
 	return ctrl.Result{}, cause
 }
 
+// --- manager wiring ---
+
+// quotaSpecChanged drops ResourceQuota update events that only touch .status.
+// The quota controller rewrites .status.used on every pod create or delete in
+// a tenant namespace; without this filter each of those would re-run a full
+// Tenant reconcile.
+var quotaSpecChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldQ, okOld := e.ObjectOld.(*corev1.ResourceQuota)
+		newQ, okNew := e.ObjectNew.(*corev1.ResourceQuota)
+		if !okOld || !okNew {
+			return true
+		}
+		return !equality.Semantic.DeepEqual(oldQ.Spec, newQ.Spec) ||
+			!equality.Semantic.DeepEqual(oldQ.Labels, newQ.Labels) ||
+			!equality.Semantic.DeepEqual(oldQ.OwnerReferences, newQ.OwnerReferences) ||
+			!oldQ.DeletionTimestamp.Equal(newQ.DeletionTimestamp)
+	},
+}
+
+// ManagedObjectCacheOptions restricts the manager's informers for the
+// children this operator creates to objects carrying its managed-by label.
+// Without it the manager caches every RoleBinding, NetworkPolicy, quota and
+// LimitRange in the cluster. Namespaces stay unfiltered because
+// reconcileNamespace must see unlabeled namespaces to refuse adopting them.
+func ManagedObjectCacheOptions() cache.Options {
+	sel := labels.SelectorFromSet(labels.Set{LabelManagedBy: managerName})
+	return cache.Options{
+		ByObject: map[client.Object]cache.ByObject{
+			&corev1.ResourceQuota{}:       {Label: sel},
+			&corev1.LimitRange{}:          {Label: sel},
+			&networkingv1.NetworkPolicy{}: {Label: sel},
+			&rbacv1.RoleBinding{}:         {Label: sel},
+			&schedulingv1.PriorityClass{}: {Label: sel},
+		},
+	}
+}
+
 // SetupWithManager registers the controller and the resources it owns.
 func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&platformv1beta1.Tenant{}).
 		Owns(&corev1.Namespace{}).
-		Owns(&corev1.ResourceQuota{}).
+		Owns(&corev1.ResourceQuota{}, builder.WithPredicates(quotaSpecChanged)).
 		Owns(&corev1.LimitRange{}).
 		Owns(&networkingv1.NetworkPolicy{}).
 		Owns(&rbacv1.RoleBinding{}).

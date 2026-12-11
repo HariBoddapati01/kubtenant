@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -30,7 +31,7 @@ import (
 
 // TestIntegration runs the real controller against a real kube-apiserver
 // (envtest): CRD CEL validation, provisioning of all guardrails, watch-driven
-// self-healing, and namespace pruning — the behaviors the fake client cannot
+// self-healing, namespace pruning, guardrail removal and adoption refusal — the behaviors the fake client cannot
 // exercise. (Owner-reference GC and namespace finalization are NOT active in
 // envtest; those paths are covered by the kind e2e job.)
 func TestIntegration(t *testing.T) {
@@ -49,6 +50,9 @@ func TestIntegration(t *testing.T) {
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  newScheme(t),
 		Metrics: metricsserver.Options{BindAddress: "0"},
+		// Same label-filtered cache as cmd/main.go, so the suite proves the
+		// controller still sees everything it needs through the filter.
+		Cache: ManagedObjectCacheOptions(),
 	})
 	if err != nil {
 		t.Fatalf("creating manager: %v", err)
@@ -73,6 +77,8 @@ func TestIntegration(t *testing.T) {
 	t.Run("ProvisionsGuardrails", func(t *testing.T) { testProvision(t, ctx, c) })
 	t.Run("SelfHeals", func(t *testing.T) { testSelfHeal(t, ctx, c) })
 	t.Run("PrunesRemovedNamespaces", func(t *testing.T) { testPrune(t, ctx, c) })
+	t.Run("RemovesDisabledGuardrails", func(t *testing.T) { testRemoval(t, ctx, c) })
+	t.Run("RefusesToAdoptUnlabeledNamespace", func(t *testing.T) { testAdoptionRefused(t, ctx, c) })
 	t.Run("ServesBothAPIVersions", func(t *testing.T) { testCrossVersion(t, ctx, c) })
 }
 
@@ -130,7 +136,7 @@ func fullTenant(name string) *platformv1beta1.Tenant {
 				MaxCPU: "4", MaxMemory: "8Gi",
 				MinPVCStorage: "1Gi", MaxPVCStorage: "100Gi",
 			},
-			NetworkIsolation: true,
+			NetworkIsolation: ptr.To(true),
 			PriorityClass:    &platformv1beta1.PriorityClassSpec{Value: 1000, Restrict: true},
 		},
 	}
@@ -325,5 +331,98 @@ func testCrossVersion(t *testing.T, ctx context.Context, c client.Client) {
 	}
 	if again.Spec.DisplayName != "written-via-beta" {
 		t.Errorf("v1alpha1 view = %q, want written-via-beta", again.Spec.DisplayName)
+	}
+}
+
+// testRemoval turns every optional guardrail off on the already-provisioned
+// "acme" tenant and expects the real API server to end up without them.
+func testRemoval(t *testing.T, ctx context.Context, c client.Client) {
+	var tn platformv1beta1.Tenant
+	if err := c.Get(ctx, types.NamespacedName{Name: "acme"}, &tn); err != nil {
+		t.Fatalf("getting tenant: %v", err)
+	}
+	tn.Spec.Owners = nil
+	tn.Spec.NetworkIsolation = ptr.To(false)
+	tn.Spec.ResourceQuota = nil
+	tn.Spec.LimitRange = nil
+	tn.Spec.PriorityClass = nil
+	tn.Spec.PodSecurity = ""
+	if err := c.Update(ctx, &tn); err != nil {
+		t.Fatalf("updating tenant: %v", err)
+	}
+
+	gone := func(obj client.Object) func() error {
+		return func() error {
+			err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !obj.GetDeletionTimestamp().IsZero() {
+				return nil
+			}
+			return fmt.Errorf("%T %s still present", obj, obj.GetName())
+		}
+	}
+	ns := "acme-dev"
+	eventually(t, "owners rolebinding removed", gone(&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: ownersRoleBindingName, Namespace: ns}}))
+	eventually(t, "deny policy removed", gone(&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: denyPolicyName, Namespace: ns}}))
+	eventually(t, "dns policy removed", gone(&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: allowDNSPolicyName, Namespace: ns}}))
+	eventually(t, "quota removed", gone(&corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: quotaName, Namespace: ns}}))
+	eventually(t, "limitrange removed", gone(&corev1.LimitRange{ObjectMeta: metav1.ObjectMeta{Name: limitRangeName, Namespace: ns}}))
+	eventually(t, "priority restrict quota removed", gone(&corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: priorityRestrictQuotaName, Namespace: ns}}))
+	eventually(t, "priorityclass removed", gone(&schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "kubtenant-acme"}}))
+	eventually(t, "PSS label released", func() error {
+		var got corev1.Namespace
+		if err := c.Get(ctx, types.NamespacedName{Name: ns}, &got); err != nil {
+			return err
+		}
+		if v, has := got.Labels[labelPSSEnforce]; has {
+			return fmt.Errorf("label still %q", v)
+		}
+		return nil
+	})
+}
+
+// testAdoptionRefused lists a pre-existing, unlabeled namespace in a new
+// tenant and expects the tenant to report Error while the namespace is left
+// exactly as it was.
+func testAdoptionRefused(t *testing.T, ctx context.Context, c client.Client) {
+	victim := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "platform-tools", Labels: map[string]string{"team": "platform"}}}
+	if err := c.Create(ctx, victim); err != nil {
+		t.Fatalf("creating namespace: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Delete(ctx, victim) })
+
+	tn := fullTenant("grabby")
+	tn.Spec.Namespaces = []string{"grabby-dev", "platform-tools"}
+	if err := c.Create(ctx, tn); err != nil {
+		t.Fatalf("creating tenant: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Delete(ctx, tn) })
+
+	eventually(t, "tenant reports Error", func() error {
+		var got platformv1beta1.Tenant
+		if err := c.Get(ctx, types.NamespacedName{Name: "grabby"}, &got); err != nil {
+			return err
+		}
+		if got.Status.Phase != platformv1beta1.TenantPhaseError {
+			return fmt.Errorf("phase=%s", got.Status.Phase)
+		}
+		return nil
+	})
+
+	var got corev1.Namespace
+	if err := c.Get(ctx, types.NamespacedName{Name: "platform-tools"}, &got); err != nil {
+		t.Fatalf("namespace: %v", err)
+	}
+	if _, labeled := got.Labels[LabelTenant]; labeled || len(got.OwnerReferences) != 0 {
+		t.Errorf("namespace was adopted: labels=%v owners=%v", got.Labels, got.OwnerReferences)
+	}
+	var rb rbacv1.RoleBinding
+	if err := c.Get(ctx, types.NamespacedName{Name: ownersRoleBindingName, Namespace: "platform-tools"}, &rb); !apierrors.IsNotFound(err) {
+		t.Errorf("owners rolebinding in refused namespace: err=%v", err)
 	}
 }

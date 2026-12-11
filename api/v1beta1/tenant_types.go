@@ -1,7 +1,6 @@
 package v1beta1
 
 import (
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -56,10 +55,13 @@ type TenantSpec struct {
 
 	// NetworkIsolation, when true, installs default-deny ingress AND egress
 	// NetworkPolicies in each namespace, plus allow-same-tenant rules in both
-	// directions and an egress allowance for DNS to kube-system.
+	// directions and an egress allowance for DNS to kube-system. Defaults to
+	// true. It is a pointer so typed clients can express an explicit false:
+	// a plain bool with omitempty is dropped from the request and the CRD
+	// default would silently turn isolation back on.
 	// +optional
 	// +kubebuilder:default=true
-	NetworkIsolation bool `json:"networkIsolation,omitempty"`
+	NetworkIsolation *bool `json:"networkIsolation,omitempty"`
 
 	// PodSecurity, when set, applies the given Pod Security Standards profile
 	// to every tenant namespace via the pod-security.kubernetes.io/enforce
@@ -190,9 +192,6 @@ type TenantStatus struct {
 	// +patchStrategy=merge
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 }
-
-// Ensure the corev1 import is retained for downstream typed helpers.
-var _ = corev1.ResourceCPU
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status

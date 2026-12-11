@@ -10,15 +10,16 @@ WORKDIR /workspace
 # Cache dependencies before copying source so layers stay warm.
 COPY go.mod go.mod
 COPY go.sum go.sum
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 COPY cmd/ cmd/
 COPY api/ api/
 COPY internal/ internal/
 
 # Build a static, stripped binary.
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -a -o manager cmd/main.go
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o manager cmd/main.go
 
 # Use distroless as the minimal, non-root runtime base.
 FROM gcr.io/distroless/static:nonroot
