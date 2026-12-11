@@ -2,6 +2,8 @@ module github.com/HariBoddapati01/kubtenant
 
 go 1.26.6
 
+toolchain go1.26.12
+
 require (
 	github.com/prometheus/client_golang v1.25.0
 	k8s.io/api v0.37.4
