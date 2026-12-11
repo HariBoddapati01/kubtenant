@@ -313,10 +313,12 @@ func testCrossVersion(t *testing.T, ctx context.Context, c client.Client) {
 	}
 	t.Cleanup(func() { _ = c.Delete(ctx, alpha) })
 
+	// The manager client reads from the informer cache, which lags the API
+	// server by one watch event, so reads after a write must be retried.
 	var beta platformv1beta1.Tenant
-	if err := c.Get(ctx, types.NamespacedName{Name: "crossver"}, &beta); err != nil {
-		t.Fatalf("reading via v1beta1: %v", err)
-	}
+	eventually(t, "crossver visible via v1beta1", func() error {
+		return c.Get(ctx, types.NamespacedName{Name: "crossver"}, &beta)
+	})
 	if beta.Spec.PodSecurity != "baseline" || len(beta.Spec.Namespaces) != 1 {
 		t.Errorf("v1beta1 view lost fields: %+v", beta.Spec)
 	}
@@ -325,13 +327,16 @@ func testCrossVersion(t *testing.T, ctx context.Context, c client.Client) {
 	if err := c.Update(ctx, &beta); err != nil {
 		t.Fatalf("updating via v1beta1: %v", err)
 	}
-	var again platformv1alpha1.Tenant
-	if err := c.Get(ctx, types.NamespacedName{Name: "crossver"}, &again); err != nil {
-		t.Fatalf("re-reading via v1alpha1: %v", err)
-	}
-	if again.Spec.DisplayName != "written-via-beta" {
-		t.Errorf("v1alpha1 view = %q, want written-via-beta", again.Spec.DisplayName)
-	}
+	eventually(t, "v1beta1 write visible via v1alpha1", func() error {
+		var again platformv1alpha1.Tenant
+		if err := c.Get(ctx, types.NamespacedName{Name: "crossver"}, &again); err != nil {
+			return err
+		}
+		if again.Spec.DisplayName != "written-via-beta" {
+			return fmt.Errorf("v1alpha1 view = %q, want written-via-beta", again.Spec.DisplayName)
+		}
+		return nil
+	})
 }
 
 // testRemoval turns every optional guardrail off on the already-provisioned
