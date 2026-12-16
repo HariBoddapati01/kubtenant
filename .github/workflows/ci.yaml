@@ -16,7 +16,7 @@ jobs:
     name: build & test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           # Reads the go and toolchain directives, so govulncheck scans the
@@ -41,7 +41,7 @@ jobs:
     name: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           # Reads the go and toolchain directives, so govulncheck scans the
@@ -63,7 +63,7 @@ jobs:
     name: envtest integration
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           # Reads the go and toolchain directives, so govulncheck scans the
@@ -78,7 +78,7 @@ jobs:
     name: helm lint + chart CRD drift
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: azure/setup-helm@v4
       - name: helm lint
         run: helm lint charts/kubtenant
@@ -95,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [ test, lint ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v3
       # Both release platforms, no push: proves the cross-compile path on
       # every PR so a Dockerfile change can't break the release job later.
@@ -114,7 +114,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [ test, lint, helm ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: azure/setup-helm@v4
       - uses: helm/kind-action@v1
         with:
