@@ -73,7 +73,7 @@ jobs:
           grep -q "image: ${IMAGE}:${GITHUB_REF_NAME}" install.yaml # pin must have applied
 
       - name: Create GitHub release with install.yaml
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: install.yaml
           generate_release_notes: true
