@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - name: helm lint
         run: helm lint charts/kubtenant
       - name: chart ClusterRole matches config/rbac/role.yaml
@@ -115,7 +115,7 @@ jobs:
     needs: [ test, lint, helm ]
     steps:
       - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - uses: helm/kind-action@v1
         with:
           cluster_name: kubtenant-demo
