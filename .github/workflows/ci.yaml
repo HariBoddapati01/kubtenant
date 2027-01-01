@@ -102,7 +102,7 @@ jobs:
       # No QEMU needed: the builder stage runs on $BUILDPLATFORM and the
       # runtime stage is a distroless COPY with no RUN steps.
       - name: Build container image for linux/amd64,linux/arm64
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
